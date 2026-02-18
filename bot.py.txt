@@ -1,0 +1,163 @@
+import discord
+from discord.ext import tasks, commands
+from discord import app_commands
+from datetime import datetime, time
+import sqlite3
+import matplotlib.pyplot as plt
+import os
+
+TOKEN = "YOUR_BOT_TOKEN"
+CHANNEL_ID = YOUR_CHANNEL_ID
+
+intents = discord.Intents.default()
+intents.presences = True
+intents.members = True
+
+bot = commands.Bot(command_prefix="!", intents=intents)
+
+# ------------------ DB設定 ------------------
+conn = sqlite3.connect("time_data.db")
+cursor = conn.cursor()
+
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS daily_time (
+    user_id INTEGER,
+    date TEXT,
+    seconds REAL
+)
+""")
+conn.commit()
+
+online_start = {}
+
+# ------------------ Presence監視 ------------------
+@bot.event
+async def on_presence_update(before, after):
+    user_id = after.id
+
+    # オンライン開始
+    if before.status == discord.Status.offline and after.status != discord.Status.offline:
+        online_start[user_id] = datetime.now()
+
+    # オフライン
+    if before.status != discord.Status.offline and after.status == discord.Status.offline:
+        if user_id in online_start:
+            duration = (datetime.now() - online_start[user_id]).total_seconds()
+            date = datetime.now().strftime("%Y-%m-%d")
+
+            cursor.execute("""
+                INSERT INTO daily_time (user_id, date, seconds)
+                VALUES (?, ?, ?)
+            """, (user_id, date, duration))
+            conn.commit()
+
+            del online_start[user_id]
+
+# ------------------ データ取得関数 ------------------
+def get_ranking(days=None):
+    if days:
+        cursor.execute(f"""
+            SELECT user_id, SUM(seconds)
+            FROM daily_time
+            WHERE date >= date('now','-{days-1} days')
+            GROUP BY user_id
+            ORDER BY SUM(seconds) DESC
+        """)
+    else:
+        cursor.execute("""
+            SELECT user_id, SUM(seconds)
+            FROM daily_time
+            GROUP BY user_id
+            ORDER BY SUM(seconds) DESC
+        """)
+    return cursor.fetchall()
+
+def get_user_week(user_id):
+    cursor.execute("""
+        SELECT date, SUM(seconds)
+        FROM daily_time
+        WHERE user_id = ?
+        AND date >= date('now','-6 days')
+        GROUP BY date
+        ORDER BY date
+    """, (user_id,))
+    return cursor.fetchall()
+
+# ------------------ グラフ生成 ------------------
+def create_graph(user_id, username):
+    data = get_user_week(user_id)
+    dates = [d[0] for d in data]
+    hours = [round(d[1]/3600, 2) for d in data]
+
+    plt.figure()
+    plt.plot(dates, hours)
+    plt.xlabel("Date")
+    plt.ylabel("Hours")
+    plt.title(f"{username} Weekly Time")
+
+    filename = f"{user_id}_week.png"
+    plt.savefig(filename)
+    plt.close()
+    return filename
+
+# ------------------ 毎日0時発表 ------------------
+@tasks.loop(time=time(0, 0))
+async def daily_report():
+    channel = bot.get_channel(CHANNEL_ID)
+
+    today_rank = get_ranking(1)
+    week_rank = get_ranking(7)
+    total_rank = get_ranking()
+
+    msg = "📊【Discord滞在時間レポート】\n\n"
+
+    msg += "🏆 今日\n"
+    for i, (uid, sec) in enumerate(today_rank, 1):
+        user = await bot.fetch_user(uid)
+        msg += f"{i}位 {user.name} {round(sec/3600,2)}時間\n"
+
+    msg += "\n🔥 週間\n"
+    for i, (uid, sec) in enumerate(week_rank, 1):
+        user = await bot.fetch_user(uid)
+        msg += f"{i}位 {user.name} {round(sec/3600,2)}時間\n"
+
+    msg += "\n👑 累計\n"
+    for i, (uid, sec) in enumerate(total_rank, 1):
+        user = await bot.fetch_user(uid)
+        msg += f"{i}位 {user.name} {round(sec/3600,2)}時間\n"
+
+    await channel.send(msg)
+
+    # グラフ送信（週間）
+    for uid, _ in week_rank:
+        user = await bot.fetch_user(uid)
+        file = create_graph(uid, user.name)
+        await channel.send(file=discord.File(file))
+        os.remove(file)
+
+# ------------------ /stats コマンド ------------------
+@bot.tree.command(name="stats", description="自分の週間データを表示")
+async def stats(interaction: discord.Interaction):
+    user_id = interaction.user.id
+    user = interaction.user
+
+    total_rank = get_ranking()
+    total_time = next((sec for uid, sec in total_rank if uid == user_id), 0)
+
+    file = create_graph(user_id, user.name)
+
+    await interaction.response.send_message(
+        f"📊 {user.name} の累計: {round(total_time/3600,2)}時間",
+        file=discord.File(file)
+    )
+
+    os.remove(file)
+
+# ------------------ 起動 ------------------
+@bot.event
+async def on_ready():
+    await bot.tree.sync()
+    daily_report.start()
+    print("Bot起動完了")
+
+bot.run(TOKEN)
